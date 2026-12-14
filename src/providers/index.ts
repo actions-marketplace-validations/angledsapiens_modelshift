@@ -9,8 +9,17 @@ import { bedrockAuth, type AwsAuth } from "./aws.js";
 export interface Message {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  /** Assistant turns: tools the model called (OpenAI Chat Completions shape, the canonical form in samples). */
+  tool_calls?: MessageToolCall[];
+  /** Tool turns: the id of the assistant tool call this result answers. */
   tool_call_id?: string;
   name?: string;
+}
+
+export interface MessageToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
 }
 
 /** OpenAI-style function tool definition (converted for other providers). */
@@ -213,6 +222,55 @@ async function sendWithFixes(send: (body: Record<string, unknown>) => ReturnType
   return { r, adj: adjustments.length ? { adjustments } : {} };
 }
 
+/* ------------------------------------------------------------------ tool history */
+
+/**
+ * Logged tool history, ready for an adapter. A tool call is sent as a structured call only when it has an id
+ * and a later tool result answers it (and vice versa), because providers reject unpaired calls and results.
+ * Anything else falls back to text: a call becomes "[tool call] name(args)" in the assistant's turn and a result
+ * becomes a user turn "[tool result] ...". `structured: false` sends all of it as text (e.g. no tools defined).
+ * `objectArgs` also sends calls whose arguments aren't a JSON object as text (providers that take parsed input).
+ */
+export function pairToolHistory(messages: Message[], opts: { structured?: boolean; objectArgs?: boolean } = {}): Message[] {
+  const structured = opts.structured ?? true;
+  const callable = (c: MessageToolCall) => !!c.id && (!opts.objectArgs || parseArgs(c.function.arguments) !== undefined);
+  const calls = new Set(messages.flatMap((m) => (m.role === "assistant" ? (m.tool_calls ?? []).filter(callable).map((c) => c.id) : [])));
+  const results = new Set(messages.filter((m) => m.role === "tool" && m.tool_call_id).map((m) => m.tool_call_id!));
+  const paired = (id?: string) => structured && !!id && calls.has(id) && results.has(id);
+  return messages.map((m) => {
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      const keep = m.tool_calls.filter((c) => paired(c.id) && callable(c));
+      const asText = m.tool_calls.filter((c) => !keep.includes(c)).map((c) => `[tool call] ${c.function.name}(${c.function.arguments})`);
+      const { tool_calls: _drop, ...rest } = m;
+      return { ...rest, content: [m.content, ...asText].filter(Boolean).join("\n"), ...(keep.length ? { tool_calls: keep } : {}) };
+    }
+    if (m.role === "tool" && !paired(m.tool_call_id)) return { role: "user", content: `[tool result] ${m.content}` };
+    return m;
+  });
+}
+
+/** Tool-call arguments as an object, or undefined when they aren't a JSON object. An empty string means no arguments. */
+export function parseArgs(args: string): Record<string, unknown> | undefined {
+  if (!args.trim()) return {};
+  try {
+    const v = JSON.parse(args);
+    return v && typeof v === "object" && !Array.isArray(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A tool result as a JSON object, for providers whose results must be objects (Gemini). */
+function resultObject(content: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(content);
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {
+    /* plain text */
+  }
+  return { result: content };
+}
+
 function openAICompatible(provider: string, model: string, base: string, headers: Record<string, string>, fetchFn: FetchFn, timeoutMs: number, urlOverride?: string): ChatProvider {
   // Fixes this model has needed once are applied up front for later requests, so each call isn't rejected first.
   const learned = new Set<string>();
@@ -221,7 +279,8 @@ function openAICompatible(provider: string, model: string, base: string, headers
     provider,
     model,
     async chat(req) {
-      const body: Record<string, unknown> = { model, messages: req.messages };
+      const messages = pairToolHistory(req.messages).map((m) => (m.role === "assistant" && m.tool_calls ? { ...m, content: m.content || null } : m));
+      const body: Record<string, unknown> = { model, messages };
       if (req.tools?.length) body.tools = req.tools;
       if (req.temperature !== undefined) body.temperature = req.temperature;
       if (req.max_tokens !== undefined) body.max_tokens = req.max_tokens;
@@ -260,9 +319,15 @@ function openAIResponses(model: string, base: string, headers: Record<string, st
     model,
     async chat(req) {
       const instructions = req.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-      const input = req.messages
-        .filter((m) => m.role !== "system")
-        .map((m) => (m.role === "tool" ? { role: "user", content: `[tool result] ${m.content}` } : { role: m.role, content: m.content }));
+      const input: unknown[] = [];
+      for (const m of pairToolHistory(req.messages)) {
+        if (m.role === "system") continue;
+        if (m.role === "tool") input.push({ type: "function_call_output", call_id: m.tool_call_id, output: m.content });
+        else {
+          if (m.content || !m.tool_calls) input.push({ role: m.role, content: m.content });
+          for (const c of m.tool_calls ?? []) input.push({ type: "function_call", call_id: c.id, name: c.function.name, arguments: c.function.arguments });
+        }
+      }
       const body: Record<string, unknown> = { model, input, store: false };
       if (instructions) body.instructions = instructions;
       if (req.tools?.length)
@@ -306,9 +371,22 @@ function anthropic(model: string, key: string, fetchFn: FetchFn, timeoutMs: numb
     model,
     async chat(req) {
       const system = req.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-      const messages = req.messages
-        .filter((m) => m.role !== "system")
-        .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.role === "tool" ? `[tool result] ${m.content}` : m.content }));
+      // Anthropic rejects tool_use / tool_result blocks when the request defines no tools: send them as text then.
+      const history = pairToolHistory(req.messages, { structured: !!req.tools?.length, objectArgs: true });
+      const turns: { role: "user" | "assistant"; content: any[] }[] = [];
+      for (const m of history) {
+        if (m.role === "system") continue;
+        const role = m.role === "assistant" ? "assistant" : "user";
+        const blocks: any[] =
+          m.role === "tool"
+            ? [{ type: "tool_result", tool_use_id: m.tool_call_id, content: m.content }]
+            : [...(m.content ? [{ type: "text", text: m.content }] : []), ...(m.tool_calls ?? []).map((c) => ({ type: "tool_use", id: c.id, name: c.function.name, input: parseArgs(c.function.arguments) }))];
+        const last = turns.at(-1);
+        // Tool results and the user's next message share one user turn (results first).
+        if (last?.role === role) last.content.push(...blocks);
+        else turns.push({ role, content: blocks });
+      }
+      const messages = turns.map((t) => ({ role: t.role, content: t.content.length === 1 && t.content[0].type === "text" ? t.content[0].text : t.content.length ? t.content : "" }));
       const body: Record<string, unknown> = { model, messages, max_tokens: req.max_tokens ?? 1024 };
       if (system) body.system = system;
       if (req.temperature !== undefined) body.temperature = req.temperature;
@@ -337,16 +415,30 @@ function gemini(model: string, key: string, fetchFn: FetchFn, timeoutMs: number)
     model: name,
     async chat(req) {
       const system = req.messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-      const contents = req.messages
-        .filter((m) => m.role !== "system")
-        .map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
+      const names = new Map(req.messages.flatMap((m) => (m.tool_calls ?? []).map((c) => [c.id, c.function.name] as const)));
+      const contents: { role: string; parts: any[] }[] = [];
+      for (const m of pairToolHistory(req.messages, { objectArgs: true })) {
+        if (m.role === "system") continue;
+        if (m.role === "tool") {
+          const part = { functionResponse: { name: names.get(m.tool_call_id!) ?? "", response: resultObject(m.content) } };
+          // Results of parallel calls go back together, in one user turn.
+          const last = contents.at(-1);
+          if (last?.role === "user" && last.parts.every((p) => p.functionResponse)) last.parts.push(part);
+          else contents.push({ role: "user", parts: [part] });
+          continue;
+        }
+        // Logged calls carry no thought signature; Gemini 3 Flash, 3.1 Flash Lite, 3.7 and 3.8 Flash accepted them without one (tested 14 Dec 2026).
+        const calls = (m.tool_calls ?? []).map((c) => ({ functionCall: { name: c.function.name, args: parseArgs(c.function.arguments) } }));
+        contents.push({ role: m.role === "assistant" ? "model" : "user", parts: [...(m.content || !calls.length ? [{ text: m.content }] : []), ...calls] });
+      }
       const generationConfig: Record<string, unknown> = {};
       if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
       if (req.max_tokens !== undefined) generationConfig.maxOutputTokens = req.max_tokens;
       if (req.json) generationConfig.responseMimeType = "application/json";
       const body: Record<string, unknown> = { contents, generationConfig };
       if (system) body.systemInstruction = { parts: [{ text: system }] };
-      if (req.tools?.length) body.tools = [{ functionDeclarations: req.tools.map((t) => ({ name: t.function.name, description: t.function.description, parameters: t.function.parameters })) }];
+      // parametersJsonSchema takes full JSON Schema; the older "parameters" field rejects keywords such as additionalProperties.
+      if (req.tools?.length) body.tools = [{ functionDeclarations: req.tools.map((t) => ({ name: t.function.name, description: t.function.description, ...(t.function.parameters ? { parametersJsonSchema: t.function.parameters } : {}) })) }];
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(name)}:generateContent`;
       const r = await postJson(fetchFn, url, { "x-goog-api-key": key }, body, timeoutMs);
       if (r.error) return { text: "", toolCalls: [], latencyMs: r.latencyMs, error: r.error };
@@ -380,14 +472,18 @@ function bedrock(model: string, auth: AwsAuth, fetchFn: FetchFn, timeoutMs: numb
     async chat(req) {
       const system = req.messages.filter((m) => m.role === "system").map((m) => ({ text: m.content }));
       // Converse needs alternating user/assistant turns starting with the user: merge neighbours.
-      const messages: { role: "user" | "assistant"; content: { text: string }[] }[] = [];
-      for (const m of req.messages) {
+      // It rejects toolUse / toolResult blocks without a toolConfig, so with no tools the history goes as text.
+      const messages: { role: "user" | "assistant"; content: any[] }[] = [];
+      for (const m of pairToolHistory(req.messages, { structured: !!req.tools?.length, objectArgs: true })) {
         if (m.role === "system") continue;
         const role = m.role === "assistant" ? "assistant" : "user";
-        const text = (m.role === "tool" ? `[tool result] ${m.content}` : m.content) || " ";
+        const blocks: any[] =
+          m.role === "tool"
+            ? [{ toolResult: { toolUseId: m.tool_call_id, content: [{ text: m.content || " " }] } }]
+            : [...(m.content || !m.tool_calls ? [{ text: m.content || " " }] : []), ...(m.tool_calls ?? []).map((c) => ({ toolUse: { toolUseId: c.id, name: c.function.name, input: parseArgs(c.function.arguments) } }))];
         const last = messages.at(-1);
-        if (last?.role === role) last.content.push({ text });
-        else messages.push({ role, content: [{ text }] });
+        if (last?.role === role) last.content.push(...blocks);
+        else messages.push({ role, content: blocks });
       }
       if (messages[0]?.role === "assistant") messages.unshift({ role: "user", content: [{ text: " " }] });
       const body: Record<string, unknown> = { messages };

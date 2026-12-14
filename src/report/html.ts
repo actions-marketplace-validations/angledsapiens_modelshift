@@ -25,6 +25,7 @@ const METRIC_LABEL: Record<string, string> = {
   "json-valid": "Valid JSON",
   "json-shape": "Same JSON keys",
   "tool-calls": "Same tool calls",
+  "tool-args-valid": "Valid tool arguments",
   refusals: "Refusals",
   assertions: "Your expected outputs",
   judge: "LLM judge: equivalent answer",

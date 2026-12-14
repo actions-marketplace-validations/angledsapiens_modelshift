@@ -1,4 +1,4 @@
-import type { Message, ToolDef } from "./providers/index.js";
+import type { Message, MessageToolCall, ToolDef } from "./providers/index.js";
 
 /**
  * A Sample is one replayable request. `reference` is the output that was logged
@@ -34,6 +34,7 @@ export interface Expect {
  *     Responses API log:  { request: { input, instructions?, tools?, max_output_tokens?, reasoning? }, response: { output: [...] } }
  *  2. Bare request body:  { messages: [...], tools?, ... , output? }
  *  3. Langfuse-style:     { input: [...messages] | "prompt", output: "..." | { content } }
+ *     (messages may be OpenAI-shaped, with tool_calls / role "tool", or Anthropic-shaped, with tool_use / tool_result blocks)
  *  4. Simple prompt:      { prompt: "...", system?: "...", output?: "..." }
  */
 export function toSample(obj: any, n: number): Sample | undefined {
@@ -49,9 +50,7 @@ export function toSample(obj: any, n: number): Sample | undefined {
   else if (typeof obj.prompt === "string") messages = [...(obj.system ? [{ role: "system" as const, content: obj.system }] : []), { role: "user", content: obj.prompt }];
   if (!messages?.length) return undefined;
 
-  const norm = messages
-    .filter((m: any) => m && typeof m.role === "string")
-    .map((m: any) => ({ role: m.role, content: contentToText(m.content), ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}), ...(m.name ? { name: m.name } : {}) })) as Message[];
+  const norm = normaliseMessages(messages);
   if (!norm.length) return undefined;
 
   const respMsg = obj.response?.choices?.[0]?.message;
@@ -78,6 +77,42 @@ export function toSample(obj: any, n: number): Sample | undefined {
   return s;
 }
 
+/**
+ * Logged messages as samples' canonical (Chat Completions) shape. Keeps the tool history: an assistant turn's
+ * tool_calls and the tool results that answer them, so a replayed conversation still pairs each result with its call.
+ * Anthropic-shaped content blocks (tool_use / tool_result), as found in some observability exports, are converted.
+ */
+function normaliseMessages(raw: any[]): Message[] {
+  const out: Message[] = [];
+  for (const m of raw) {
+    if (!m || typeof m.role !== "string") continue;
+    const blocks: any[] = Array.isArray(m.content) ? m.content : [];
+    if (blocks.some((b) => b?.type === "tool_use" || b?.type === "tool_result")) {
+      if (m.role === "assistant") {
+        const calls = blocks.filter((b) => b?.type === "tool_use").map((b) => toolCall(b.id, b.name, b.input));
+        out.push({ role: "assistant", content: contentToText(blocks.filter((b) => b?.type !== "tool_use")), tool_calls: calls });
+      } else {
+        for (const b of blocks.filter((x) => x?.type === "tool_result")) out.push({ role: "tool", content: contentToText(b.content), ...(b.tool_use_id ? { tool_call_id: String(b.tool_use_id) } : {}) });
+        const rest = blocks.filter((b) => b?.type !== "tool_result");
+        if (rest.length) out.push({ role: m.role, content: contentToText(rest) });
+      }
+      continue;
+    }
+    const msg: Message = { role: m.role, content: contentToText(m.content) };
+    const calls = Array.isArray(m.tool_calls) ? m.tool_calls.filter((c: any) => c?.function?.name).map((c: any) => toolCall(c.id, c.function.name, c.function.arguments)) : [];
+    if (calls.length) msg.tool_calls = calls;
+    if (m.tool_call_id) msg.tool_call_id = String(m.tool_call_id);
+    if (m.name) msg.name = m.name;
+    out.push(msg);
+  }
+  return out;
+}
+
+/** A tool call in the canonical shape. Arguments are kept as a JSON string (objects are serialised). An empty id means "unknown". */
+function toolCall(id: unknown, name: unknown, args: unknown): MessageToolCall {
+  return { id: id == null ? "" : String(id), type: "function", function: { name: String(name ?? ""), arguments: typeof args === "string" ? args : JSON.stringify(args ?? {}) } };
+}
+
 /** Responses API request: instructions + input (a string, or messages and function-call items) as chat messages. */
 function responsesInput(req: any): any[] {
   const out: any[] = [];
@@ -85,7 +120,13 @@ function responsesInput(req: any): any[] {
   if (typeof req.input === "string") out.push({ role: "user", content: req.input });
   else if (Array.isArray(req.input))
     for (const it of req.input) {
-      if (it?.type === "function_call_output") out.push({ role: "tool", content: typeof it.output === "string" ? it.output : JSON.stringify(it.output), ...(it.call_id ? { tool_call_id: it.call_id } : {}) });
+      if (it?.type === "function_call") {
+        // Consecutive calls (and a call right after the assistant's text) belong to one assistant turn.
+        const call = toolCall(it.call_id, it.name, it.arguments);
+        const last = out.at(-1);
+        if (last?.role === "assistant") (last.tool_calls ??= []).push(call);
+        else out.push({ role: "assistant", content: "", tool_calls: [call] });
+      } else if (it?.type === "function_call_output") out.push({ role: "tool", content: typeof it.output === "string" ? it.output : JSON.stringify(it.output), ...(it.call_id ? { tool_call_id: it.call_id } : {}) });
       else if (typeof it?.role === "string") out.push({ role: it.role === "developer" ? "system" : it.role, content: it.content });
     }
   return out;
@@ -125,10 +166,30 @@ export function redact(text: string): string {
   return t;
 }
 
+/** Tool-call arguments: redact inside the JSON, so the result still parses (a redacted number becomes a string). */
+function redactArgs(args: string): string {
+  try {
+    return JSON.stringify(redactJson(JSON.parse(args)));
+  } catch {
+    return redact(args);
+  }
+}
+
+function redactJson(v: unknown): unknown {
+  if (typeof v === "string") return redact(v);
+  if (typeof v === "number") {
+    const r = redact(String(v));
+    return r === String(v) ? v : r;
+  }
+  if (Array.isArray(v)) return v.map(redactJson);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactJson(x)]));
+  return v;
+}
+
 export function redactSample(s: Sample): Sample {
   return {
     ...s,
-    messages: s.messages.map((m) => ({ ...m, content: redact(m.content) })),
+    messages: s.messages.map((m) => ({ ...m, content: redact(m.content), ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c) => ({ ...c, function: { ...c.function, arguments: redactArgs(c.function.arguments) } })) } : {}) })),
     ...(s.reference ? { reference: redact(s.reference) } : {}),
   };
 }

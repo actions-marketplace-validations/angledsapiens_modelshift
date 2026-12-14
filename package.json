@@ -1,6 +1,6 @@
 {
   "name": "modelshift",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Know what breaks before your LLM is switched off: find retiring, removed and silently redirected models in your repo, and test replacements with honest statistics.",
   "license": "MIT",
   "author": "Angled Sapiens (https://github.com/angledsapiens)",

@@ -164,6 +164,7 @@ test("capture reads Responses API logs and keeps the reasoning effort", () => {
     { role: "system", content: "Classify sentiment." },
     { role: "system", content: "One word." },
     { role: "user", content: "It broke." },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
     { role: "tool", content: "order 12", tool_call_id: "c1" },
   ]);
   assert.deepEqual(s.tools, [{ type: "function", function: { name: "lookup", description: "Find order", parameters: { type: "object" } } }]);

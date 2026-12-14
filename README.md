@@ -200,7 +200,7 @@ modelshift capture logs.jsonl --no-redact
 | Langfuse-style | `{"input": [...messages] or "prompt text", "output": "..." or {"content": "..."}}` |
 | Simple prompt | `{"prompt": "...", "system": "...", "output": "..."}` |
 
-Tools, temperature, `max_tokens` (or `max_completion_tokens` / `max_output_tokens`), reasoning effort and JSON mode are carried over. From Responses API logs, `instructions` and developer messages become system messages, function-call results become tool messages, and flat tool definitions are converted to the samples' format. A logged answer is kept as the sample's `reference`, used mainly when the old model can no longer be called. Lines that can't be understood are skipped and counted.
+Tools, temperature, `max_tokens` (or `max_completion_tokens` / `max_output_tokens`), reasoning effort and JSON mode are carried over. From Responses API logs, `instructions` and developer messages become system messages, function calls and their results become assistant tool calls and tool messages, and flat tool definitions are converted to the samples' format. Earlier tool steps in a logged conversation are kept: each assistant turn's tool calls and the tool results that answer them (Anthropic-style `tool_use` / `tool_result` blocks are converted too). Redaction also covers tool-call arguments, and keeps them valid JSON. A logged answer is kept as the sample's `reference`, used mainly when the old model can no longer be called. Lines that can't be understood are skipped and counted.
 
 ### `import promptfoo`: reuse Promptfoo tests
 
@@ -305,7 +305,7 @@ A samples file is JSONL: one JSON object per line, each a request that can be re
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | A unique name, shown in reports. |
-| `messages` | yes | Chat messages: `system`, `user`, `assistant` and `tool` roles, each with `content`. |
+| `messages` | yes | Chat messages: `system`, `user`, `assistant` and `tool` roles, each with `content`. An `assistant` turn can carry `tool_calls` (`[{"id", "type": "function", "function": {"name", "arguments"}}]`, as in Chat Completions), and a `tool` message names the call it answers in `tool_call_id`. |
 | `tools` | no | OpenAI-style function tools: `[{"type": "function", "function": {"name", "description", "parameters"}}]`. They are converted for providers that use a different format. |
 | `temperature` | no | Sent as is. When left out, the provider's default is used. `--temperature` overrides it. |
 | `max_tokens` | no | Output limit. When left out, the provider's default is used (Anthropic needs one, so 1024 is sent). Sent as `max_output_tokens` on the Responses API. |
@@ -313,6 +313,18 @@ A samples file is JSONL: one JSON object per line, each a request that can be re
 | `json` | no | Ask for a JSON object where the provider supports a JSON mode (OpenAI-compatible providers, Azure, Google). Bedrock's Converse API has no JSON mode, so there the prompt's own instructions decide. |
 | `reference` | no | The answer logged in production. Used when the old model can't be called (as the judge's reference), and in the similarity check when there's only one old answer to compare. |
 | `expect` | no | Your own rules for a correct answer (below). |
+
+**Earlier tool steps** are sent in each provider's own format, so the model sees a real tool conversation:
+
+| Provider | Tool calls | Tool results |
+|---|---|---|
+| OpenAI-compatible, Azure | assistant `tool_calls` | `tool` messages |
+| `openai-responses` | `function_call` items | `function_call_output` items |
+| Anthropic | `tool_use` blocks | `tool_result` blocks |
+| Google Gemini | `functionCall` parts | `functionResponse` parts |
+| Bedrock (Converse) | `toolUse` blocks | `toolResult` blocks |
+
+A call is sent this way only when it has an id that a later tool result answers, because providers reject unmatched calls and results. Otherwise it is sent as text: `[tool call] name(arguments)` in the assistant's turn, and `[tool result] ...` as a user turn. Anthropic and Bedrock also get text when the sample has no `tools`, because they reject tool blocks without tool definitions. Gemini gets tool schemas as `parametersJsonSchema`, which accepts full JSON Schema (its older `parameters` field rejects keywords such as `additionalProperties`).
 
 ### Expected-output rules (`expect`)
 
@@ -378,7 +390,7 @@ npx modelshift run --from openai:gpt-4o-mini-2024-07-18 \
   --to openai-responses:gpt-6-luna --reasoning-effort none
 ```
 
-Each request is translated: system messages become `instructions`, function tools are flattened to the Responses format, `max_tokens` becomes `max_output_tokens`, JSON mode becomes `text.format`, and reasoning effort becomes `reasoning.effort`. Tool results are sent as user text, as for Anthropic. Requests are sent with `store: false`, so OpenAI doesn't keep your test traffic as stored responses.
+Each request is translated: system messages become `instructions`, function tools are flattened to the Responses format, `max_tokens` becomes `max_output_tokens`, JSON mode becomes `text.format`, and reasoning effort becomes `reasoning.effort`. Earlier tool calls and their results are sent as `function_call` and `function_call_output` items. Requests are sent with `store: false`, so OpenAI doesn't keep your test traffic as stored responses.
 
 Things that behave differently from Chat Completions, seen on the live API in November 2026:
 
@@ -544,7 +556,7 @@ The verdict in plain words: the smaller model looks fine at a glance and is fast
 
 | Verdict | Shown as | When |
 |---|---|---|
-| **Not safe to switch yet** | 🔴 `NOT SAFE TO SWITCH YET` | At least one *fail*-level check (errors, valid JSON, JSON keys, tool calls, refusals, your expected outputs, judge) got worse beyond the noise floor, significant after correction. |
+| **Not safe to switch yet** | 🔴 `NOT SAFE TO SWITCH YET` | At least one *fail*-level check (errors, valid JSON, JSON keys, tool calls, tool arguments, refusals, your expected outputs, judge) got worse beyond the noise floor, significant after correction. |
 | **Review before switching** | 🟡 `REVIEW BEFORE SWITCHING` | Nothing failed outright, but at least one of these: a near miss; the meaning check flagged; behaviour drift; a check fell short in candidate-only mode; a model was silently redirected; median latency more than doubled; **or part of the test didn't run** (a blocking problem). |
 | **Likely safe to switch** | 🟢 `LIKELY SAFE TO SWITCH` | None of the above, and every part of the test ran. |
 
@@ -614,6 +626,7 @@ One row per check that applied to at least one sample.
 | **json-valid** (Valid JSON) | Whether the answer parses as JSON (a ```` ```json ```` fence is allowed). | Samples with `json: true`, or where the old model answers with JSON at least half the time. Tool-call answers are skipped. | fail |
 | **json-shape** (Same JSON keys) | Whether the answer's top-level JSON keys are the same as the old model's most common set of keys (a JSON list counts as one shape). Catches dropped or renamed fields. | Samples where the old model answers with JSON. | fail |
 | **tool-calls** (Same tool calls) | Whether the answer calls the same set of tools as the old model usually does (or, like it, calls none). | Samples with `tools`, or where the old model called a tool. | fail |
+| **tool-args-valid** (Valid tool arguments) | Whether every tool call names a tool that was offered and has arguments that are a JSON object matching that tool's `parameters` schema: required fields, types, `enum` and `const` values, and no unknown fields when `additionalProperties` is `false`. Answers without tool calls count as valid. The example shows what was wrong. Needs no baseline, so it still runs when the old model can't be called. | Samples with `tools`. | fail |
 | **refusals** | Share of answers that look like a refusal ("I can't help with...", "As an AI...", "I must decline", in the first 400 characters). Tool calls never count. | Every sample. | fail |
 | **assertions** (Your expected outputs) | Share of answers that pass the sample's `expect` rules. | Samples with `expect` rules. | fail |
 | **judge** (LLM judge) | Share of answers the judge model rates an acceptable substitute for the old model's answer. | Runs with `--judge`. | fail |
@@ -928,7 +941,7 @@ Outputs: `status` (`ok` or `flagged`), `markdown` (path to the summary) and, for
 - **Small samples mean wide intervals.** With fewer than 20 samples, only large changes can be detected. The confidence level says so.
 - **Checks measure what they measure.** Rules, JSON and tool checks are precise but narrow. The judge and meaning checks are broader but depend on the judge or embedding model. None of them replaces a human look at the examples.
 - **One turn at a time.** Each sample is one request. Multi-turn conversations are replayed with the logged history, not as a live conversation, and tool results aren't fed back.
-- **Tool arguments** aren't compared yet, only which tools were called.
+- **Tool arguments** are checked against each tool's schema, but not yet compared with the old model's arguments. The schema check covers `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `items`, `nullable` and `anyOf` / `oneOf` / `allOf`. Other keywords (formats, lengths, patterns, `$ref`) are ignored, so it can miss a problem but won't flag valid arguments because of them.
 - **Bedrock has no JSON mode** in the Converse API, so JSON-mode samples rely on the prompt there.
 - **The calendar** is only as current as its last update (a weekly job flags source changes for a human to apply); `--live` and `--probe` catch what it misses.
 - **Azure deployments** are named by you, so `scan` only knows the model when the code or config names it. Azure dates apply when the file shows it talks to Azure.
@@ -962,7 +975,7 @@ Outputs: `status` (`ok` or `flagged`), `markdown` (path to the summary) and, for
 - Hosted retirement alerts across many repos (email or Slack)
 - Prompt adaptation hints for the new model
 - More log importers (LangSmith, OpenTelemetry GenAI spans)
-- Multi-turn conversations, and tool-call order and argument checks
+- Multi-turn conversations, tool-call order, and comparing tool arguments with the old model's
 
 ## Contributing
 

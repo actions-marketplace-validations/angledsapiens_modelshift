@@ -6,6 +6,7 @@ import type { JudgeScores } from "./judge.js";
 import { ResponseCache } from "./cache.js";
 import { SEMANTIC_MIN_EFFECT, type SemanticScores } from "./semantic.js";
 import { findProblems, type Problem } from "./problems.js";
+import { toolCallErrors } from "./schema.js";
 
 export interface SampleRun {
   id: string;
@@ -147,6 +148,10 @@ interface MetricDef {
   includeErrors?: boolean; // errored outputs count (only for the error metric)
   applies: (sample: Sample, baselineOk: ChatResponse[]) => boolean;
   value: Extract;
+  /** Applies even when the baseline produced nothing usable (the old model may already be gone). */
+  noBaseline?: (sample: Sample) => boolean;
+  /** Why a response failed, shown under its example. */
+  explain?: (r: ChatResponse, sample: Sample) => string | undefined;
 }
 
 const METRICS: MetricDef[] = [
@@ -185,6 +190,15 @@ const METRICS: MetricDef[] = [
       const expected = mode(baselineOk.map(toolSignature));
       return expected === undefined ? undefined : toolSignature(r) === expected ? 1 : 0;
     },
+  },
+  {
+    name: "tool-args-valid",
+    description: "Tool-call arguments are a JSON object that matches the tool's parameter schema (answers without tool calls count as valid).",
+    direction: "higher-is-better",
+    applies: (s) => !!s.tools?.length,
+    noBaseline: (s) => !!s.tools?.length,
+    value: (r, { sample }) => (toolCallErrors(r, sample.tools).length ? 0 : 1),
+    explain: (r, sample) => toolCallErrors(r, sample.tools).slice(0, 3).join("; ") || undefined,
   },
   {
     name: "refusals",
@@ -232,7 +246,7 @@ export function analyze(samples: Sample[], runs: SampleRun[], opts: { prices?: P
       if (!sample) continue;
       const baselineOk = run.baseline.filter((r) => !r.error);
       // With no working baseline, judge metrics that don't need one (assertions, JSON validity when requested).
-      const applies = def.includeErrors || (baselineOk.length ? def.applies(sample, baselineOk) : def.name === "assertions" ? def.applies(sample, []) : def.name === "json-valid" ? !!sample.json : def.name === "refusals");
+      const applies = def.includeErrors || (baselineOk.length ? def.applies(sample, baselineOk) : def.name === "assertions" ? def.applies(sample, []) : def.name === "json-valid" ? !!sample.json : def.name === "refusals" || !!def.noBaseline?.(sample));
       if (!applies) continue;
       const ctx = { sample, baselineOk };
       const b = metricValues(def, run.baseline, ctx);
@@ -253,7 +267,9 @@ export function analyze(samples: Sample[], runs: SampleRun[], opts: { prices?: P
         const badIdx = c.findIndex((v) => (def.direction === "higher-is-better" ? v === 0 : v === 1));
         const cResp = run.candidate.filter((r) => def.includeErrors || !r.error)[Math.max(0, badIdx)];
         const bResp = (def.includeErrors ? run.baseline : baselineOk)[0];
-        examples.push({ id: run.id, metric: def.name, baseline: trimOut(bResp), candidate: trimOut(cResp) });
+        const why = cResp && def.explain?.(cResp, sample);
+        examples.push({ id: run.id, metric: def.name, baseline: trimOut(bResp), candidate: trimOut(cResp) + (why ? `
+→ ${why}` : "") });
       }
     }
     if (!deltas.length) {
